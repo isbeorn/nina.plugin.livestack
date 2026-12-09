@@ -189,9 +189,10 @@ namespace NINA.Plugin.Livestack.Image {
             return output;
         }
 
-        public void RemoveHotPixelOutliers(float[] imageData, int width, int height, int neighborSize = 1, double outlierFactor = 10.0) {
+        public void RemoveHotPixelOutliers(float[] imageData, int width, int height, int neighborSize = 1, double outlierFactor = 10.0, int neighborStep = 1) {
             ArgumentNullException.ThrowIfNull(imageData);
             ArgumentOutOfRangeException.ThrowIfNegative(neighborSize);
+            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(neighborStep);
             if (imageData.Length != AffineResampler.GetLength(width, height)) {
                 throw new ArgumentException("Pixels must match the frame dimensions.", nameof(imageData));
             }
@@ -208,8 +209,8 @@ namespace NINA.Plugin.Livestack.Image {
 
                     for (int dy = -neighborSize; dy <= neighborSize; dy++) {
                         for (int dx = -neighborSize; dx <= neighborSize; dx++) {
-                            int nx = x + dx;
-                            int ny = y + dy;
+                            int nx = x + dx * neighborStep;
+                            int ny = y + dy * neighborStep;
 
                             if ((dx != 0 || dy != 0) && nx >= 0 && nx < width && ny >= 0 && ny < height) {
                                 float neighborValue = imageData[ny * width + nx];
