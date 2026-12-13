@@ -127,5 +127,91 @@ namespace nina.plugin.livestack.test {
             Assert.That(allocated, Is.LessThan(length + 4096));
             Assert.That(bag.Stack, Is.SameAs(pixels));
         }
+
+        [TestCase(1)]
+        [TestCase(2)]
+        public void HotPixelCleanupVectorizedPathMatchesReferenceAcrossAllRegions(int step) {
+            const int width = 131, height = 97;
+            Random rng = new(900 + step);
+            float[] original = new float[width * height];
+            for (int y = 0; y < height; y++) {
+                for (int x = 0; x < width; x++) {
+                    float baseLevel = step == 2
+                        ? (((x & 1) == 0 && (y & 1) == 0) ? 0.1f : ((x & 1) == 1 && (y & 1) == 1) ? 0.25f : 0.18f)
+                        : 0.15f;
+                    original[(y * width) + x] = baseLevel + (float)((rng.NextDouble() - 0.5) * 0.004);
+                }
+            }
+            // Inject hot and cold outliers on corners, borders, AVX2 interior and scalar tail.
+            foreach (int idx in new[] { 0, width - 1, (height - 1) * width, (height * width) - 1, 1 * width + 1, 10 * width + 12, 50 * width + 129, 95 * width + 64 }) {
+                original[idx] = (idx & 1) == 0 ? 0.95f : 0.001f;
+            }
+
+            float[] expected = new float[original.Length];
+            for (int y = 0; y < height; y++) {
+                for (int x = 0; x < width; x++) {
+                    float sum = 0f, sumSq = 0f;
+                    int count = 0;
+                    for (int dy = -1; dy <= 1; dy++) {
+                        for (int dx = -1; dx <= 1; dx++) {
+                            if (dx == 0 && dy == 0) { continue; }
+                            int nx = x + (dx * step), ny = y + (dy * step);
+                            if (nx >= 0 && nx < width && ny >= 0 && ny < height) {
+                                float v = original[(ny * width) + nx];
+                                sum += v;
+                                sumSq += v * v;
+                                count++;
+                            }
+                        }
+                    }
+                    float mean = sum / count;
+                    float stdDev = (float)Math.Sqrt(Math.Max((sumSq / count) - (mean * mean), 0f));
+                    int index = (y * width) + x;
+                    expected[index] = Math.Abs(original[index] - mean) > 10.0 * stdDev ? mean : original[index];
+                }
+            }
+
+            float[] actual = (float[])original.Clone();
+            ImageMath.Instance.RemoveHotPixelOutliers(actual, width, height, neighborSize: 1, outlierFactor: 10.0, neighborStep: step);
+            FloatAssert.AreEqual(expected, actual, absTol: 1e-6f, relTol: 1e-6f);
+        }
+
+        [Test]
+        public void LargeFrameBackgroundExtractionFlattensGradientWhilePreservingStars() {
+            const int width = 1291, height = 967;
+            float[] original = new float[width * height];
+            Random rng = new(5150);
+            for (int y = 0; y < height; y++) {
+                double yn = (2.0 * y / (height - 1)) - 1.0;
+                for (int x = 0; x < width; x++) {
+                    double xn = (2.0 * x / (width - 1)) - 1.0;
+                    double gradient = 0.25 + (0.08 * xn) - (0.06 * yn) + (0.04 * xn * xn) + (0.03 * yn * yn) - (0.02 * xn * yn);
+                    original[(y * width) + x] = (float)(gradient + ((rng.NextDouble() - 0.5) * 0.002));
+                }
+            }
+            // Place synthetic stars across the frame.
+            int[] starIndices = { 200 * width + 300, 480 * width + 640, 750 * width + 1000 };
+            foreach (int star in starIndices) {
+                original[star] = 0.92f;
+            }
+
+            float[] extracted = ImageMath.Instance.CreateBackgroundExtractedPreview(original, width, height, 1.0);
+            float[] inplace = (float[])original.Clone();
+            ImageMath.Instance.CreateBackgroundExtractedPreviewInto(inplace, inplace, width, height, 1.0);
+            FloatAssert.AreEqual(extracted, inplace, absTol: 0, relTol: 0);
+
+            // Sample background corners and center: gradient range (~0.24) should collapse to < 0.005.
+            float[] bgSamples = {
+                extracted[20 * width + 20],
+                extracted[20 * width + (width - 21)],
+                extracted[(height - 21) * width + 20],
+                extracted[(height - 21) * width + (width - 21)],
+                extracted[(height / 2) * width + (width / 2)]
+            };
+            Assert.That(bgSamples.Max() - bgSamples.Min(), Is.LessThan(0.005f), "Large-frame ABE must flatten 2D gradients across corners and center.");
+            foreach (int star in starIndices) {
+                Assert.That(extracted[star], Is.GreaterThan(0.75f), "ABE must preserve bright stars.");
+            }
+        }
     }
 }

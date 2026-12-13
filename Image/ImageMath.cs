@@ -3,6 +3,8 @@ using System.Buffers;
 using System.Collections.Generic;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 using System.Threading.Tasks;
 using System.Threading;
 using System.Windows;
@@ -14,6 +16,8 @@ namespace NINA.Plugin.Livestack.Image {
     public class ImageMath : IImageMath {
         private const int AbeDefaultBoxSize = 5;
         private const int AbeDefaultBoxSeparation = 5;
+        private const int AbeMaxGridAxisSamples = 64;
+        private const int AbeMaxAdaptiveBoxSize = 11;
         private const double AbeDefaultGlobalDeviation = 0.8d;
         private const double AbeDefaultGlobalUnbalance = 1.8d;
         private const int AbeDefaultFunctionDegree = 4;
@@ -196,24 +200,39 @@ namespace NINA.Plugin.Livestack.Image {
             if (imageData.Length != AffineResampler.GetLength(width, height)) {
                 throw new ArgumentException("Pixels must match the frame dimensions.", nameof(imageData));
             }
+            if (neighborSize == 0) {
+                return;
+            }
+            if (neighborSize == 1 && outlierFactor >= 0d && outlierFactor <= 1e18d && width > 2 * neighborStep && height > 2 * neighborStep) {
+                RemoveHotPixelOutliersRadius1(imageData, width, height, (float)(outlierFactor * outlierFactor), neighborStep);
+                return;
+            }
+
             using ImageBufferLease corrected = ImageBufferPool.Shared.Rent(imageData.Length);
             float[] output = corrected.Buffer;
+            double factorSquared = outlierFactor >= 0d ? outlierFactor * outlierFactor : -1d;
 
             // Read only the original frame until every neighborhood has been evaluated.
-            Parallel.For(0, height, y => {
+            for (int y = 0; y < height; y++) {
                 for (int x = 0; x < width; x++) {
-                    int index = y * width + x;
-                    float sum = 0;
-                    float sumSquared = 0;
+                    int index = (y * width) + x;
+                    float sum = 0f;
+                    float sumSquared = 0f;
                     int count = 0;
 
                     for (int dy = -neighborSize; dy <= neighborSize; dy++) {
+                        int ny = y + (dy * neighborStep);
+                        if (ny < 0 || ny >= height) {
+                            continue;
+                        }
+                        int nyOffset = ny * width;
                         for (int dx = -neighborSize; dx <= neighborSize; dx++) {
-                            int nx = x + dx * neighborStep;
-                            int ny = y + dy * neighborStep;
-
-                            if ((dx != 0 || dy != 0) && nx >= 0 && nx < width && ny >= 0 && ny < height) {
-                                float neighborValue = imageData[ny * width + nx];
+                            if (dx == 0 && dy == 0) {
+                                continue;
+                            }
+                            int nx = x + (dx * neighborStep);
+                            if (nx >= 0 && nx < width) {
+                                float neighborValue = imageData[nyOffset + nx];
                                 sum += neighborValue;
                                 sumSquared += neighborValue * neighborValue;
                                 count++;
@@ -221,14 +240,161 @@ namespace NINA.Plugin.Livestack.Image {
                         }
                     }
 
-                    float mean = sum / count;
-                    float variance = sumSquared / count - mean * mean;
-                    float stdDev = (float)Math.Sqrt(Math.Max(variance, 0f)); // Avoid negative variance due to floating-point precision
+                    if (count == 0) {
+                        output[index] = imageData[index];
+                        continue;
+                    }
 
-                    output[index] = Math.Abs(imageData[index] - mean) > outlierFactor * stdDev ? mean : imageData[index];
+                    float mean = sum / count;
+                    float variance = Math.Max((sumSquared / count) - (mean * mean), 0f);
+                    float diff = imageData[index] - mean;
+                    bool isOutlier = factorSquared >= 0d
+                        ? (diff * diff) > (factorSquared * variance)
+                        : Math.Abs(diff) > (outlierFactor * Math.Sqrt(variance));
+                    output[index] = isOutlier ? mean : imageData[index];
                 }
-            });
+            }
             output.CopyTo(imageData, 0);
+        }
+
+        private static unsafe void RemoveHotPixelOutliersRadius1(float[] imageData, int width, int height, float factorSquared, int step) {
+            int ringSize = step + 1;
+            float[][] ring = new float[ringSize][];
+            try {
+                for (int i = 0; i < ringSize; i++) {
+                    ring[i] = ArrayPool<float>.Shared.Rent(width);
+                }
+
+                int interiorEndX = width - step;
+                Vector256<float> inv8Vec = Vector256.Create(0.125f);
+                Vector256<float> zeroVec = Vector256<float>.Zero;
+                Vector256<float> factorSqVec = Vector256.Create(factorSquared);
+
+                for (int y = 0; y < height; y++) {
+                    int rowOffset = y * width;
+                    float[] currRow = ring[y % ringSize];
+                    Array.Copy(imageData, rowOffset, currRow, 0, width);
+
+                    bool hasPrev = y >= step;
+                    bool hasNext = y + step < height;
+                    float[] prevRow = hasPrev ? ring[(y - step) % ringSize] : null;
+                    int nextRowOffset = hasNext ? (y + step) * width : -1;
+
+                    if (!hasPrev || !hasNext) {
+                        for (int x = 0; x < width; x++) {
+                            imageData[rowOffset + x] = EvaluateRadius1Border(prevRow, currRow, imageData, nextRowOffset, x, width, step, factorSquared);
+                        }
+                        continue;
+                    }
+
+                    for (int x = 0; x < step; x++) {
+                        imageData[rowOffset + x] = EvaluateRadius1Border(prevRow, currRow, imageData, nextRowOffset, x, width, step, factorSquared);
+                    }
+
+                    int col = step;
+                    if (Avx2.IsSupported && interiorEndX - col >= 8) {
+                        int vectorEnd = interiorEndX - 7;
+                        fixed (float* prevPtr = prevRow)
+                        fixed (float* currPtr = currRow)
+                        fixed (float* imgBase = imageData) {
+                            float* nextPtr = imgBase + nextRowOffset;
+                            float* dstRow = imgBase + rowOffset;
+
+                            for (; col < vectorEnd; col += 8) {
+                                Vector256<float> n0 = Vector256.Load(prevPtr + col - step);
+                                Vector256<float> n1 = Vector256.Load(prevPtr + col);
+                                Vector256<float> n2 = Vector256.Load(prevPtr + col + step);
+                                Vector256<float> n3 = Vector256.Load(currPtr + col - step);
+                                Vector256<float> n4 = Vector256.Load(currPtr + col + step);
+                                Vector256<float> n5 = Vector256.Load(nextPtr + col - step);
+                                Vector256<float> n6 = Vector256.Load(nextPtr + col);
+                                Vector256<float> n7 = Vector256.Load(nextPtr + col + step);
+
+                                Vector256<float> sum = ((n0 + n1) + (n2 + n3)) + ((n4 + n5) + (n6 + n7));
+                                Vector256<float> sumSq;
+                                if (Fma.IsSupported) {
+                                    Vector256<float> s0 = Fma.MultiplyAdd(n1, n1, n0 * n0);
+                                    Vector256<float> s1 = Fma.MultiplyAdd(n3, n3, n2 * n2);
+                                    Vector256<float> s2 = Fma.MultiplyAdd(n5, n5, n4 * n4);
+                                    Vector256<float> s3 = Fma.MultiplyAdd(n7, n7, n6 * n6);
+                                    sumSq = (s0 + s1) + (s2 + s3);
+                                } else {
+                                    sumSq = (((n0 * n0) + (n1 * n1)) + ((n2 * n2) + (n3 * n3)))
+                                        + (((n4 * n4) + (n5 * n5)) + ((n6 * n6) + (n7 * n7)));
+                                }
+
+                                Vector256<float> mean = sum * inv8Vec;
+                                Vector256<float> variance = Vector256.Max((sumSq * inv8Vec) - (mean * mean), zeroVec);
+                                Vector256<float> center = Vector256.Load(currPtr + col);
+                                Vector256<float> diff = center - mean;
+                                Vector256<float> isOutlier = Vector256.GreaterThan(diff * diff, factorSqVec * variance);
+                                Vector256.Store(Vector256.ConditionalSelect(isOutlier, mean, center), dstRow + col);
+                            }
+                        }
+                    }
+
+                    for (; col < interiorEndX; col++) {
+                        float n0 = prevRow[col - step];
+                        float n1 = prevRow[col];
+                        float n2 = prevRow[col + step];
+                        float n3 = currRow[col - step];
+                        float n4 = currRow[col + step];
+                        float n5 = imageData[nextRowOffset + col - step];
+                        float n6 = imageData[nextRowOffset + col];
+                        float n7 = imageData[nextRowOffset + col + step];
+
+                        float sum = ((n0 + n1) + (n2 + n3)) + ((n4 + n5) + (n6 + n7));
+                        float sumSq = (((n0 * n0) + (n1 * n1)) + ((n2 * n2) + (n3 * n3)))
+                            + (((n4 * n4) + (n5 * n5)) + ((n6 * n6) + (n7 * n7)));
+                        float mean = sum * 0.125f;
+                        float variance = Math.Max((sumSq * 0.125f) - (mean * mean), 0f);
+                        float center = currRow[col];
+                        float diff = center - mean;
+                        imageData[rowOffset + col] = (diff * diff) > (factorSquared * variance) ? mean : center;
+                    }
+
+                    for (int x = interiorEndX; x < width; x++) {
+                        imageData[rowOffset + x] = EvaluateRadius1Border(prevRow, currRow, imageData, nextRowOffset, x, width, step, factorSquared);
+                    }
+                }
+            } finally {
+                for (int i = 0; i < ringSize; i++) {
+                    if (ring[i] != null) {
+                        ArrayPool<float>.Shared.Return(ring[i]);
+                    }
+                }
+            }
+        }
+
+        private static float EvaluateRadius1Border(float[] prevRow, float[] currRow, float[] imageData, int nextRowOffset, int x, int width, int step, float factorSquared) {
+            float sum = 0f;
+            float sumSq = 0f;
+            int count = 0;
+            bool hasLeft = x >= step;
+            bool hasRight = x + step < width;
+
+            if (prevRow != null) {
+                if (hasLeft) { float v = prevRow[x - step]; sum += v; sumSq += v * v; count++; }
+                { float v = prevRow[x]; sum += v; sumSq += v * v; count++; }
+                if (hasRight) { float v = prevRow[x + step]; sum += v; sumSq += v * v; count++; }
+            }
+            if (hasLeft) { float v = currRow[x - step]; sum += v; sumSq += v * v; count++; }
+            if (hasRight) { float v = currRow[x + step]; sum += v; sumSq += v * v; count++; }
+            if (nextRowOffset >= 0) {
+                if (hasLeft) { float v = imageData[nextRowOffset + x - step]; sum += v; sumSq += v * v; count++; }
+                { float v = imageData[nextRowOffset + x]; sum += v; sumSq += v * v; count++; }
+                if (hasRight) { float v = imageData[nextRowOffset + x + step]; sum += v; sumSq += v * v; count++; }
+            }
+
+            float center = currRow[x];
+            if (count == 0) {
+                return center;
+            }
+
+            float mean = sum / count;
+            float variance = Math.Max((sumSq / count) - (mean * mean), 0f);
+            float diff = center - mean;
+            return (diff * diff) > (factorSquared * variance) ? mean : center;
         }
 
         public Bitmap MergeGray16ToRGB48(Bitmap red, Bitmap green, Bitmap blue) {
@@ -430,35 +596,32 @@ namespace NINA.Plugin.Livestack.Image {
         }
 
         private static List<BackgroundSample> GenerateAutomaticBackgroundSamples(float[] data, int width, int height) {
-            int boxSize = Math.Min(AbeDefaultBoxSize, Math.Min(width, height));
-            int samplePitch = Math.Max(1, AbeDefaultBoxSize + AbeDefaultBoxSeparation);
+            int defaultPitch = Math.Max(1, AbeDefaultBoxSize + AbeDefaultBoxSeparation);
+            int maxDim = Math.Max(width, height);
+            int samplePitch = Math.Max(defaultPitch, (maxDim + AbeMaxGridAxisSamples - 1) / AbeMaxGridAxisSamples);
+            int desiredBoxSize = samplePitch > defaultPitch
+                ? Math.Clamp(samplePitch / 12, AbeDefaultBoxSize, AbeMaxAdaptiveBoxSize)
+                : AbeDefaultBoxSize;
+            int boxSize = Math.Min(desiredBoxSize, Math.Min(width, height));
             int columns = Math.Max(1, 1 + Math.Max(0, width - boxSize) / samplePitch);
             int rows = Math.Max(1, 1 + Math.Max(0, height - boxSize) / samplePitch);
-            BackgroundSample[] candidates = new BackgroundSample[columns * rows];
-            bool[] valid = new bool[candidates.Length];
+            List<BackgroundSample> samples = new List<BackgroundSample>(columns * rows);
+            double invWidthSpan = width <= 1 ? 0d : 1d / (width - 1d);
+            double invHeightSpan = height <= 1 ? 0d : 1d / (height - 1d);
 
-            Parallel.For(0, rows, row => {
+            for (int row = 0; row < rows; row++) {
                 int startY = Math.Min(row * samplePitch, Math.Max(0, height - boxSize));
                 int endY = Math.Min(height, startY + boxSize);
+                double y = height <= 1 ? 0d : ((startY + endY - 1d) * invHeightSpan) - 1d;
 
                 for (int column = 0; column < columns; column++) {
                     int startX = Math.Min(column * samplePitch, Math.Max(0, width - boxSize));
                     int endX = Math.Min(width, startX + boxSize);
-                    int index = (row * columns) + column;
 
                     if (TryEstimateCellBackground(data, width, startX, endX, startY, endY, out float background)) {
-                        double x = width <= 1 ? 0d : ((startX + endX - 1d) / (width - 1d)) - 1d;
-                        double y = height <= 1 ? 0d : ((startY + endY - 1d) / (height - 1d)) - 1d;
-                        candidates[index] = new BackgroundSample(x, y, background);
-                        valid[index] = true;
+                        double x = width <= 1 ? 0d : ((startX + endX - 1d) * invWidthSpan) - 1d;
+                        samples.Add(new BackgroundSample(x, y, background));
                     }
-                }
-            });
-
-            List<BackgroundSample> samples = new List<BackgroundSample>(candidates.Length);
-            for (int i = 0; i < candidates.Length; i++) {
-                if (valid[i]) {
-                    samples.Add(candidates[i]);
                 }
             }
 
@@ -681,97 +844,158 @@ namespace NINA.Plugin.Livestack.Image {
             return model;
         }
 
-        private static void ApplyPolynomialBackgroundCorrection(float[] data, float[] output, int width, int height, double[] coefficients, int degree, float globalBackground, float strength) {
-            float[] simdOffsets = CreateSimdOffsets();
+        private static unsafe void ApplyPolynomialBackgroundCorrection(float[] data, float[] output, int width, int height, double[] coefficients, int degree, float globalBackground, float strength) {
             float xStep = width > 1 ? 2f / (width - 1) : 0f;
             float yStep = height > 1 ? 2f / (height - 1) : 0f;
+            Vector256<float> offsets8 = Vector256.Create(0f, 1f, 2f, 3f, 4f, 5f, 6f, 7f);
+            Vector256<float> xStepVec = Vector256.Create(xStep);
+            Vector256<float> xStepOffsets = offsets8 * xStepVec;
+            Vector256<float> xStep8 = Vector256.Create(8f * xStep);
+            Vector256<float> xStep16 = Vector256.Create(16f * xStep);
+            Vector256<float> xStep24 = Vector256.Create(24f * xStep);
+            Vector256<float> xStep32 = Vector256.Create(32f * xStep);
+            Vector256<float> zero = Vector256<float>.Zero;
+            Vector256<float> one = Vector256.Create(1f);
+            Vector256<float> xBase = Vector256.Create(width > 1 ? -1f : 0f) + xStepOffsets;
 
-            Parallel.For(0, height, y => {
-                float yNormalized = height > 1 ? -1f + (y * yStep) : 0f;
-                int rowOffset = y * width;
-                int x = 0;
+            fixed (float* srcBase = data)
+            fixed (float* dstBase = output) {
+                for (int y = 0; y < height; y++) {
+                    double yNormalized = height > 1 ? -1d + (y * (double)yStep) : 0d;
+                    ComputeRowPolynomialCoefficients(coefficients, degree, yNormalized, globalBackground, strength, out float q0, out float q1, out float q2, out float q3, out float q4);
 
-                if (System.Numerics.Vector.IsHardwareAccelerated) {
-                    ApplyPolynomialBackgroundCorrectionVectorized(data, output, rowOffset, width, yNormalized, xStep, coefficients, degree, globalBackground, strength, simdOffsets, ref x);
-                }
+                    int rowOffset = y * width;
+                    float* srcRow = srcBase + rowOffset;
+                    float* dstRow = dstBase + rowOffset;
+                    int x = 0;
 
-                for (; x < width; x++) {
-                    float xNormalized = width > 1 ? -1f + (x * xStep) : 0f;
-                    float model = (float)EvaluatePolynomial(coefficients, degree, xNormalized, yNormalized);
-                    float value = data[rowOffset + x] - ((model - globalBackground) * strength);
+                    if (Avx2.IsSupported && width >= 8) {
+                        Vector256<float> q0Vec = Vector256.Create(q0);
+                        Vector256<float> q1Vec = Vector256.Create(q1);
+                        Vector256<float> q2Vec = Vector256.Create(q2);
+                        Vector256<float> q3Vec = Vector256.Create(q3);
+                        Vector256<float> q4Vec = Vector256.Create(q4);
+                        Vector256<float> xVec0 = xBase;
 
-                    if (float.IsNaN(value) || float.IsInfinity(value)) {
-                        value = 0f;
+                        if (Fma.IsSupported && width >= 32) {
+                            Vector256<float> xVec1 = xVec0 + xStep8;
+                            Vector256<float> xVec2 = xVec0 + xStep16;
+                            Vector256<float> xVec3 = xVec0 + xStep24;
+                            int unrollEnd = width - 31;
+
+                            for (; x < unrollEnd; x += 32) {
+                                Vector256<float> c0 = Fma.MultiplyAdd(q4Vec, xVec0, q3Vec);
+                                Vector256<float> c1 = Fma.MultiplyAdd(q4Vec, xVec1, q3Vec);
+                                Vector256<float> c2 = Fma.MultiplyAdd(q4Vec, xVec2, q3Vec);
+                                Vector256<float> c3 = Fma.MultiplyAdd(q4Vec, xVec3, q3Vec);
+
+                                c0 = Fma.MultiplyAdd(c0, xVec0, q2Vec);
+                                c1 = Fma.MultiplyAdd(c1, xVec1, q2Vec);
+                                c2 = Fma.MultiplyAdd(c2, xVec2, q2Vec);
+                                c3 = Fma.MultiplyAdd(c3, xVec3, q2Vec);
+
+                                c0 = Fma.MultiplyAdd(c0, xVec0, q1Vec);
+                                c1 = Fma.MultiplyAdd(c1, xVec1, q1Vec);
+                                c2 = Fma.MultiplyAdd(c2, xVec2, q1Vec);
+                                c3 = Fma.MultiplyAdd(c3, xVec3, q1Vec);
+
+                                c0 = Fma.MultiplyAdd(c0, xVec0, q0Vec);
+                                c1 = Fma.MultiplyAdd(c1, xVec1, q0Vec);
+                                c2 = Fma.MultiplyAdd(c2, xVec2, q0Vec);
+                                c3 = Fma.MultiplyAdd(c3, xVec3, q0Vec);
+
+                                Vector256<float> v0 = Vector256.Load(srcRow + x) + c0;
+                                Vector256<float> v1 = Vector256.Load(srcRow + x + 8) + c1;
+                                Vector256<float> v2 = Vector256.Load(srcRow + x + 16) + c2;
+                                Vector256<float> v3 = Vector256.Load(srcRow + x + 24) + c3;
+
+                                v0 = Vector256.Min(Vector256.ConditionalSelect(Vector256.GreaterThan(v0, zero), v0, zero), one);
+                                v1 = Vector256.Min(Vector256.ConditionalSelect(Vector256.GreaterThan(v1, zero), v1, zero), one);
+                                v2 = Vector256.Min(Vector256.ConditionalSelect(Vector256.GreaterThan(v2, zero), v2, zero), one);
+                                v3 = Vector256.Min(Vector256.ConditionalSelect(Vector256.GreaterThan(v3, zero), v3, zero), one);
+
+                                Vector256.Store(v0, dstRow + x);
+                                Vector256.Store(v1, dstRow + x + 8);
+                                Vector256.Store(v2, dstRow + x + 16);
+                                Vector256.Store(v3, dstRow + x + 24);
+
+                                xVec0 += xStep32;
+                                xVec1 += xStep32;
+                                xVec2 += xStep32;
+                                xVec3 += xStep32;
+                            }
+                        }
+
+                        int vectorEnd = width - 7;
+                        for (; x < vectorEnd; x += 8) {
+                            Vector256<float> corr;
+                            if (Fma.IsSupported) {
+                                corr = Fma.MultiplyAdd(q4Vec, xVec0, q3Vec);
+                                corr = Fma.MultiplyAdd(corr, xVec0, q2Vec);
+                                corr = Fma.MultiplyAdd(corr, xVec0, q1Vec);
+                                corr = Fma.MultiplyAdd(corr, xVec0, q0Vec);
+                            } else {
+                                corr = (((((q4Vec * xVec0) + q3Vec) * xVec0) + q2Vec) * xVec0 + q1Vec) * xVec0 + q0Vec;
+                            }
+
+                            Vector256<float> value = Vector256.Load(srcRow + x) + corr;
+                            value = Vector256.Min(Vector256.ConditionalSelect(Vector256.GreaterThan(value, zero), value, zero), one);
+                            Vector256.Store(value, dstRow + x);
+                            xVec0 += xStep8;
+                        }
                     }
 
-                    output[rowOffset + x] = Math.Clamp(value, 0f, 1f);
+                    for (; x < width; x++) {
+                        float xNormalized = width > 1 ? -1f + (x * xStep) : 0f;
+                        float corr = (((((q4 * xNormalized) + q3) * xNormalized + q2) * xNormalized) + q1) * xNormalized + q0;
+                        float value = srcRow[x] + corr;
+                        if (float.IsNaN(value) || float.IsInfinity(value)) {
+                            value = 0f;
+                        }
+                        dstRow[x] = Math.Clamp(value, 0f, 1f);
+                    }
                 }
-            });
-        }
-
-        private static void ApplyPolynomialBackgroundCorrectionVectorized(float[] data, float[] output, int rowOffset, int width, float yNormalized, float xStep, double[] coefficients, int degree, float globalBackground, float strength, float[] simdOffsets, ref int x) {
-            int vectorEnd = width - (width % System.Numerics.Vector<float>.Count);
-            var offsets = new System.Numerics.Vector<float>(simdOffsets);
-            var xStepVector = new System.Numerics.Vector<float>(xStep);
-            var y = new System.Numerics.Vector<float>(yNormalized);
-            var global = new System.Numerics.Vector<float>(globalBackground);
-            var strengthVector = new System.Numerics.Vector<float>(strength);
-            var zero = System.Numerics.Vector<float>.Zero;
-            var one = new System.Numerics.Vector<float>(1f);
-
-            for (; x < vectorEnd; x += System.Numerics.Vector<float>.Count) {
-                var xNormalized = new System.Numerics.Vector<float>(-1f + (x * xStep)) + (offsets * xStepVector);
-                var model = EvaluatePolynomialVector(coefficients, degree, xNormalized, y);
-                var value = new System.Numerics.Vector<float>(data, rowOffset + x) - ((model - global) * strengthVector);
-                value = System.Numerics.Vector.Min(System.Numerics.Vector.Max(value, zero), one);
-                value.CopyTo(output, rowOffset + x);
             }
         }
 
-        private static System.Numerics.Vector<float> EvaluatePolynomialVector(double[] coefficients, int degree, System.Numerics.Vector<float> x, System.Numerics.Vector<float> y) {
-            int index = 0;
-            var model = new System.Numerics.Vector<float>((float)coefficients[index++]);
+        private static void ComputeRowPolynomialCoefficients(double[] c, int degree, double y, double globalBackground, double strength,
+                out float q0, out float q1, out float q2, out float q3, out float q4) {
+            double p0 = c[0];
+            double p1 = 0d;
+            double p2 = 0d;
+            double p3 = 0d;
+            double p4 = 0d;
 
             if (degree >= 1) {
-                model += (new System.Numerics.Vector<float>((float)coefficients[index++]) * x)
-                    + (new System.Numerics.Vector<float>((float)coefficients[index++]) * y);
+                p1 = c[1];
+                p0 += c[2] * y;
             }
-
             if (degree >= 2) {
-                var x2 = x * x;
-                var y2 = y * y;
-                model += (new System.Numerics.Vector<float>((float)coefficients[index++]) * x2)
-                    + (new System.Numerics.Vector<float>((float)coefficients[index++]) * x * y)
-                    + (new System.Numerics.Vector<float>((float)coefficients[index++]) * y2);
-
+                double y2 = y * y;
+                p2 = c[3];
+                p1 += c[4] * y;
+                p0 += c[5] * y2;
                 if (degree >= 3) {
-                    var x3 = x2 * x;
-                    var y3 = y2 * y;
-                    model += (new System.Numerics.Vector<float>((float)coefficients[index++]) * x3)
-                        + (new System.Numerics.Vector<float>((float)coefficients[index++]) * x2 * y)
-                        + (new System.Numerics.Vector<float>((float)coefficients[index++]) * x * y2)
-                        + (new System.Numerics.Vector<float>((float)coefficients[index++]) * y3);
-
+                    double y3 = y2 * y;
+                    p3 = c[6];
+                    p2 += c[7] * y;
+                    p1 += c[8] * y2;
+                    p0 += c[9] * y3;
                     if (degree >= 4) {
-                        model += (new System.Numerics.Vector<float>((float)coefficients[index++]) * x3 * x)
-                            + (new System.Numerics.Vector<float>((float)coefficients[index++]) * x3 * y)
-                            + (new System.Numerics.Vector<float>((float)coefficients[index++]) * x2 * y2)
-                            + (new System.Numerics.Vector<float>((float)coefficients[index++]) * x * y3)
-                            + (new System.Numerics.Vector<float>((float)coefficients[index]) * y3 * y);
+                        p4 = c[10];
+                        p3 += c[11] * y;
+                        p2 += c[12] * y2;
+                        p1 += c[13] * y3;
+                        p0 += c[14] * (y3 * y);
                     }
                 }
             }
 
-            return model;
-        }
-
-        private static float[] CreateSimdOffsets() {
-            float[] offsets = new float[System.Numerics.Vector<float>.Count];
-            for (int i = 0; i < offsets.Length; i++) {
-                offsets[i] = i;
-            }
-
-            return offsets;
+            q0 = (float)((globalBackground - p0) * strength);
+            q1 = (float)(-p1 * strength);
+            q2 = (float)(-p2 * strength);
+            q3 = (float)(-p3 * strength);
+            q4 = (float)(-p4 * strength);
         }
 
         private static double GetMedian(double[] values, int count) {
@@ -802,63 +1026,79 @@ namespace NINA.Plugin.Livestack.Image {
             }
 
             const int maxSamples = 256;
-            int step = Math.Max(1, (int)Math.Ceiling(Math.Sqrt(cellPixels / (double)maxSamples)));
-            int estimatedSamples = ((cellWidth + step - 1) / step) * ((cellHeight + step - 1) / step);
-            float[] samples = ArrayPool<float>.Shared.Rent(estimatedSamples);
+            int step = cellPixels <= maxSamples ? 1 : Math.Max(1, (int)Math.Ceiling(Math.Sqrt(cellPixels / (double)maxSamples)));
+            Span<float> samples = stackalloc float[maxSamples];
             int count = 0;
             int minimumSampleCount = Math.Min(8, cellPixels);
 
-            try {
-                for (int y = startY; y < endY; y += step) {
-                    int rowOffset = y * width;
-                    for (int x = startX; x < endX; x += step) {
-                        float value = data[rowOffset + x];
-                        if (!float.IsNaN(value) && !float.IsInfinity(value)) {
-                            samples[count] = value;
-                            count++;
-                        }
+            for (int y = startY; y < endY; y += step) {
+                int rowOffset = y * width;
+                for (int x = startX; x < endX; x += step) {
+                    float value = data[rowOffset + x];
+                    if (float.IsFinite(value)) {
+                        samples[count++] = value;
                     }
                 }
+            }
 
-                if (count < minimumSampleCount) {
-                    background = 0f;
-                    return false;
+            if (count < minimumSampleCount) {
+                background = 0f;
+                return false;
+            }
+
+            Span<float> filled = samples.Slice(0, count);
+            if (count <= 32) {
+                InsertionSort(filled);
+            } else {
+                filled.Sort();
+            }
+
+            int lower = 0;
+            int upper = count;
+            double clippedMean = 0d;
+            double clippedMedian = 0d;
+            double clippedSigma = 0d;
+            for (int iteration = 0; iteration < 5; iteration++) {
+                CalculateSortedRangeStatistics(filled, lower, upper, out clippedMean, out clippedMedian, out clippedSigma);
+                if (clippedSigma <= 0d) {
+                    break;
                 }
 
-                Array.Sort(samples, 0, count);
-
-                int lower = 0;
-                int upper = count;
-                for (int iteration = 0; iteration < 5; iteration++) {
-                    CalculateSortedRangeStatistics(samples, lower, upper, out double mean, out double median, out double sigma);
-                    if (sigma <= 0d) {
-                        break;
-                    }
-
-                    int nextLower = LowerBound(samples, lower, upper, median - (3d * sigma));
-                    int nextUpper = UpperBound(samples, lower, upper, median + (3d * sigma));
-                    if (nextUpper - nextLower < minimumSampleCount || (nextLower == lower && nextUpper == upper)) {
-                        break;
-                    }
-
-                    lower = nextLower;
-                    upper = nextUpper;
+                int nextLower = LowerBound(filled, lower, upper, clippedMedian - (3d * clippedSigma));
+                int nextUpper = UpperBound(filled, lower, upper, clippedMedian + (3d * clippedSigma));
+                if (nextUpper - nextLower < minimumSampleCount || (nextLower == lower && nextUpper == upper)) {
+                    break;
                 }
 
-                CalculateSortedRangeStatistics(samples, lower, upper, out double clippedMean, out double clippedMedian, out double clippedSigma);
-                double mode = (2.5d * clippedMedian) - (1.5d * clippedMean);
-                if (clippedSigma > 0d && ((clippedMean - clippedMedian) / clippedSigma) > 0.3d) {
-                    mode = clippedMedian;
+                lower = nextLower;
+                upper = nextUpper;
+                if (iteration == 4) {
+                    CalculateSortedRangeStatistics(filled, lower, upper, out clippedMean, out clippedMedian, out clippedSigma);
                 }
+            }
 
-                background = Math.Clamp((float)mode, 0f, 1f);
-                return true;
-            } finally {
-                ArrayPool<float>.Shared.Return(samples);
+            double mode = (2.5d * clippedMedian) - (1.5d * clippedMean);
+            if (clippedSigma > 0d && ((clippedMean - clippedMedian) / clippedSigma) > 0.3d) {
+                mode = clippedMedian;
+            }
+
+            background = Math.Clamp((float)mode, 0f, 1f);
+            return true;
+        }
+
+        private static void InsertionSort(Span<float> values) {
+            for (int i = 1; i < values.Length; i++) {
+                float key = values[i];
+                int j = i - 1;
+                while (j >= 0 && values[j] > key) {
+                    values[j + 1] = values[j];
+                    j--;
+                }
+                values[j + 1] = key;
             }
         }
 
-        private static void CalculateSortedRangeStatistics(float[] sortedValues, int lower, int upper, out double mean, out double median, out double sigma) {
+        private static void CalculateSortedRangeStatistics(ReadOnlySpan<float> sortedValues, int lower, int upper, out double mean, out double median, out double sigma) {
             int count = upper - lower;
             if (count <= 0) {
                 mean = 0d;
@@ -882,7 +1122,7 @@ namespace NINA.Plugin.Livestack.Image {
             sigma = Math.Sqrt(Math.Max(variance, 0d));
         }
 
-        private static int LowerBound(float[] sortedValues, int lower, int upper, double value) {
+        private static int LowerBound(ReadOnlySpan<float> sortedValues, int lower, int upper, double value) {
             int left = lower;
             int right = upper;
             while (left < right) {
@@ -897,7 +1137,7 @@ namespace NINA.Plugin.Livestack.Image {
             return left;
         }
 
-        private static int UpperBound(float[] sortedValues, int lower, int upper, double value) {
+        private static int UpperBound(ReadOnlySpan<float> sortedValues, int lower, int upper, double value) {
             int left = lower;
             int right = upper;
             while (left < right) {

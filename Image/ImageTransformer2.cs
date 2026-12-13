@@ -7,6 +7,7 @@ using NINA.Image.ImageAnalysis;
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using System.Threading;
 using System.Threading.Tasks;
@@ -24,7 +25,6 @@ namespace NINA.Plugin.Livestack.Image {
         private const int MaxQuadMatchPairs = 160;
         private const int MaxStableSelectionCandidates = 2000;
         private const int StableSelectionGridSize = 32;
-        private const int MinimumTriangleSetForParallelVoting = 1024;
         private const double SaturationThreshold = 65000d;
         private const double MaxTriangleScaleDelta = 0.12d;
         private const double MinTriangleLongestSide = 12d;
@@ -1728,57 +1728,46 @@ namespace NINA.Plugin.Livestack.Image {
         /// <returns>A flattened reference-by-target vote matrix.</returns>
         private int[] ComputeVotingMatrix(int starCount1, int starCount2, List<Triangle> triangles1, List<Triangle> triangles2, double maxTriangleDistance) {
             double maxTriangleDistanceSquared = maxTriangleDistance * maxTriangleDistance;
+            double expMaxScale = Math.Exp(MaxTriangleScaleDelta);
+            double invExpMaxScale = Math.Exp(-MaxTriangleScaleDelta);
             int[] votingMatrix = new int[starCount1 * starCount2];
 
             bool isTriangleSet1Smaller = triangles1.Count <= triangles2.Count;
-            var smallerTriangleSet = isTriangleSet1Smaller ? triangles1 : triangles2;
-            var largerTriangleSet = isTriangleSet1Smaller ? triangles2 : triangles1;
-            var triangleComparer = new TriangleComparer();
+            ReadOnlySpan<Triangle> smallerSpan = CollectionsMarshal.AsSpan(isTriangleSet1Smaller ? triangles1 : triangles2);
+            ReadOnlySpan<Triangle> largerSpan = CollectionsMarshal.AsSpan(isTriangleSet1Smaller ? triangles2 : triangles1);
 
-            if (smallerTriangleSet.Count < MinimumTriangleSetForParallelVoting || Environment.ProcessorCount == 1) {
-                for (int smallerIndex = 0; smallerIndex < smallerTriangleSet.Count; smallerIndex++) {
-                    AccumulateTriangleVotes(smallerTriangleSet[smallerIndex], largerTriangleSet, isTriangleSet1Smaller, starCount2, maxTriangleDistance, maxTriangleDistanceSquared, triangleComparer, votingMatrix);
+            int rangeStart = 0;
+            int rangeEnd = 0;
+            for (int smallerIndex = 0; smallerIndex < smallerSpan.Length; smallerIndex++) {
+                ref readonly Triangle smallerTriangle = ref smallerSpan[smallerIndex];
+                double minSide3 = smallerTriangle.Side3 - maxTriangleDistance;
+                double maxSide3 = smallerTriangle.Side3 + maxTriangleDistance;
+
+                while (rangeStart < largerSpan.Length && largerSpan[rangeStart].Side3 < minSide3) {
+                    rangeStart++;
                 }
-                return votingMatrix;
-            }
+                if (rangeEnd < rangeStart) {
+                    rangeEnd = rangeStart;
+                }
+                while (rangeEnd < largerSpan.Length && largerSpan[rangeEnd].Side3 <= maxSide3) {
+                    rangeEnd++;
+                }
 
-            object mergeLock = new object();
-            Parallel.For(0, smallerTriangleSet.Count,
-                () => new int[votingMatrix.Length],
-                (smallerIndex, _, localVotes) => {
-                    AccumulateTriangleVotes(smallerTriangleSet[smallerIndex], largerTriangleSet, isTriangleSet1Smaller, starCount2, maxTriangleDistance, maxTriangleDistanceSquared, triangleComparer, localVotes);
-                    return localVotes;
-                },
-                localVotes => {
-                    lock (mergeLock) {
-                        for (int i = 0; i < votingMatrix.Length; i++) {
-                            votingMatrix[i] += localVotes[i];
-                        }
-                    }
-                });
+                if (rangeStart < rangeEnd) {
+                    AccumulateTriangleVotes(smallerTriangle, largerSpan, rangeStart, rangeEnd, isTriangleSet1Smaller, starCount2, maxTriangleDistanceSquared, expMaxScale, invExpMaxScale, votingMatrix);
+                }
+            }
 
             return votingMatrix;
         }
 
-        /// <summary>
-        /// Adds weighted votes from the nearest compatible triangle descriptors.
-        /// </summary>
-        /// <param name="smallerTriangle">Triangle descriptor from the smaller descriptor set.</param>
-        /// <param name="largerTriangleSet">Sorted larger descriptor set.</param>
-        /// <param name="isTriangleSet1Smaller">Whether the smaller descriptor set belongs to the reference stars.</param>
-        /// <param name="starCount2">Target-star count used as the flattened matrix stride.</param>
-        /// <param name="maxTriangleDistance">Maximum normalized descriptor distance.</param>
-        /// <param name="maxTriangleDistanceSquared">Squared maximum normalized descriptor distance.</param>
-        /// <param name="triangleComparer">Comparer used for range searches in the sorted descriptor set.</param>
-        /// <param name="voteBuffer">Vote matrix to update.</param>
-        private void AccumulateTriangleVotes(Triangle smallerTriangle, List<Triangle> largerTriangleSet, bool isTriangleSet1Smaller, int starCount2, double maxTriangleDistance, double maxTriangleDistanceSquared, TriangleComparer triangleComparer, int[] voteBuffer) {
+        private void AccumulateTriangleVotes(in Triangle smallerTriangle, ReadOnlySpan<Triangle> largerSpan, int rangeStart, int rangeEnd,
+                bool isTriangleSet1Smaller, int starCount2, double maxTriangleDistanceSquared, double expMaxScale, double invExpMaxScale, int[] voteBuffer) {
             double smallerSide3 = smallerTriangle.Side3;
             double smallerSide2 = smallerTriangle.Side2;
-
-            int rangeStart = largerTriangleSet.BinarySearch(new Triangle { Side3 = smallerSide3 - maxTriangleDistance }, triangleComparer);
-            int rangeEnd = largerTriangleSet.BinarySearch(new Triangle { Side3 = smallerSide3 + maxTriangleDistance }, triangleComparer);
-            rangeStart = rangeStart < 0 ? ~rangeStart : rangeStart;
-            rangeEnd = rangeEnd < 0 ? ~rangeEnd : rangeEnd;
+            double smallerSide1 = smallerTriangle.Side1 + 1e-6d;
+            double minLargerSide1 = smallerSide1 * invExpMaxScale;
+            double maxLargerSide1 = smallerSide1 * expMaxScale;
 
             Span<int> bestTriangleIndices = stackalloc int[MaxTriangleCandidates];
             Span<double> bestTriangleDistances = stackalloc double[MaxTriangleCandidates];
@@ -1788,22 +1777,25 @@ namespace NINA.Plugin.Livestack.Image {
             }
 
             int candidateCount = 0;
+            double thresholdSquared = maxTriangleDistanceSquared;
             for (int largerIndex = rangeStart; largerIndex < rangeEnd; largerIndex++) {
-                var largerTriangle = largerTriangleSet[largerIndex];
-                double scaleDelta = Math.Abs(Math.Log((smallerTriangle.Side1 + 1e-6d) / (largerTriangle.Side1 + 1e-6d)));
-                if (scaleDelta > MaxTriangleScaleDelta) {
+                ref readonly Triangle largerTriangle = ref largerSpan[largerIndex];
+                double largerSide1 = largerTriangle.Side1 + 1e-6d;
+                if (largerSide1 < minLargerSide1 || largerSide1 > maxLargerSide1) {
                     continue;
                 }
 
-                double distanceSquared =
-                    ((smallerSide3 - largerTriangle.Side3) * (smallerSide3 - largerTriangle.Side3)) +
-                    ((smallerSide2 - largerTriangle.Side2) * (smallerSide2 - largerTriangle.Side2));
-
-                if (distanceSquared >= maxTriangleDistanceSquared) {
+                double d3 = smallerSide3 - largerTriangle.Side3;
+                double d2 = smallerSide2 - largerTriangle.Side2;
+                double distanceSquared = (d3 * d3) + (d2 * d2);
+                if (distanceSquared >= thresholdSquared) {
                     continue;
                 }
 
                 InsertTriangleCandidate(largerIndex, distanceSquared, bestTriangleIndices, bestTriangleDistances, ref candidateCount);
+                if (candidateCount == MaxTriangleCandidates) {
+                    thresholdSquared = bestTriangleDistances[MaxTriangleCandidates - 1];
+                }
             }
 
             for (int candidateRank = 0; candidateRank < candidateCount; candidateRank++) {
@@ -1813,7 +1805,7 @@ namespace NINA.Plugin.Livestack.Image {
                 }
 
                 int voteWeight = MaxTriangleCandidates - candidateRank;
-                AddTriangleVotes(voteBuffer, starCount2, smallerTriangle, largerTriangleSet[largerIndex], isTriangleSet1Smaller, voteWeight);
+                AddTriangleVotes(voteBuffer, starCount2, smallerTriangle, largerSpan[largerIndex], isTriangleSet1Smaller, voteWeight);
             }
         }
 

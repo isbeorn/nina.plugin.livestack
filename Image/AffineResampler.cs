@@ -18,22 +18,20 @@ namespace NINA.Plugin.Livestack.Image {
                 where TSource : unmanaged, INumberBase<TSource>
                 where TDestination : unmanaged, INumberBase<TDestination> {
             Validate(source, destination, width, height, matrix);
+            if (typeof(TDestination) == typeof(float) && (typeof(TSource) == typeof(float) || typeof(TSource) == typeof(ushort))) {
+                TransformToFloatFast(source, (float[])(object)destination, width, height, matrix, flipped);
+                return;
+            }
             double outputScale = typeof(TDestination) == typeof(ushort) ? ushort.MaxValue : 1;
-            ProcessRows(width, height, y => {
+            for (int y = 0; y < height; y++) {
                 // Keep the original operation order so subpixel coordinates and borders round identically.
                 double a = matrix[0, 0], by = matrix[0, 1] * y, tx = matrix[0, 2];
                 double c = matrix[1, 0], dy = matrix[1, 1] * y, ty = matrix[1, 2];
                 for (int x = 0; x < width; x++) {
-                    if (typeof(TDestination) == typeof(float) && x <= width - 4
-                        && TrySampleFour(source, width, height, x, a, by, tx, c, dy, ty, flipped, out Vector128<float> values)) {
-                        values.CopyTo(((float[])(object)destination).AsSpan(y * width + x));
-                        x += 3;
-                        continue;
-                    }
                     bool valid = TrySample(source, width, height, a * x + by + tx, c * x + dy + ty, flipped, out float value);
                     destination[y * width + x] = valid ? TDestination.CreateSaturating(value * outputScale) : TDestination.Zero;
                 }
-            });
+            }
         }
 
         internal static void Accumulate<TSource>(TSource[] source, float[] stack, uint[] counts, int uniformCount, int width, int height, double[,] matrix, bool flipped)
@@ -52,16 +50,15 @@ namespace NINA.Plugin.Livestack.Image {
         internal static void AccumulateValidated<TSource, TCount>(TSource[] source, float[] stack, TCount[] counts, int uniformCount, int width, int height, double[,] matrix, bool flipped)
                 where TSource : unmanaged, INumberBase<TSource>
                 where TCount : unmanaged, INumberBase<TCount> {
-            ProcessRows(width, height, y => {
+            if (typeof(TSource) == typeof(float) || typeof(TSource) == typeof(ushort)) {
+                AccumulateFast(source, stack, counts, uniformCount, width, height, matrix, flipped);
+                return;
+            }
+            for (int y = 0; y < height; y++) {
                 // Hoist row-invariant work without accumulating coordinate drift across the row.
                 double a = matrix[0, 0], by = matrix[0, 1] * y, tx = matrix[0, 2];
                 double c = matrix[1, 0], dy = matrix[1, 1] * y, ty = matrix[1, 2];
                 for (int x = 0; x < width; x++) {
-                    if (x <= width - 4 && TrySampleFour(source, width, height, x, a, by, tx, c, dy, ty, flipped, out Vector128<float> values)) {
-                        AccumulateFour(stack, counts, uniformCount, y * width + x, values);
-                        x += 3;
-                        continue;
-                    }
                     if (!TrySample(source, width, height, a * x + by + tx, c * x + dy + ty, flipped, out float value)) {
                         continue;
                     }
@@ -72,7 +69,7 @@ namespace NINA.Plugin.Livestack.Image {
                         counts[index] = TCount.CreateChecked(count + 1);
                     }
                 }
-            });
+            }
         }
 
         internal static void Validate(Array source, Array destination, int width, int height, double[,] matrix) {
@@ -116,16 +113,6 @@ namespace NINA.Plugin.Livestack.Image {
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static double Interpolate(double first, double second, double fraction) {
             return fraction == 0 ? first : first + (second - first) * fraction;
-        }
-
-        private static void ProcessRows(int width, int height, Action<int> processRow) {
-            if ((long)width * height < 262144) {
-                for (int row = 0; row < height; row++) {
-                    processRow(row);
-                }
-            } else {
-                Parallel.For(0, height, processRow);
-            }
         }
     }
 }
