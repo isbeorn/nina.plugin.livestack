@@ -14,6 +14,29 @@ namespace nina.plugin.livestack.test {
         }
 
         [Test]
+        public void HotPixelCleanupOnBayerDataComparesOnlySameColorPixels() {
+            const int width = 32, height = 24;
+            float[] image = new float[width * height];
+            for (int y = 0; y < height; y++) {
+                for (int x = 0; x < width; x++) {
+                    float level = (x & 1) == 0 && (y & 1) == 0 ? 0.0086f : (x & 1) == 1 && (y & 1) == 1 ? 0.0217f : 0.0241f;
+                    image[y * width + x] = level + 0.0001f * ((x * 7 + y * 13) % 5);
+                }
+            }
+            float[] clean = (float[])image.Clone();
+            int hotRed = 10 * width + 12, hotBlue = 11 * width + 13;
+            image[hotRed] = image[hotBlue] = 0.9f;
+
+            ImageMath.Instance.RemoveHotPixelOutliers(image, width, height, neighborStep: 2);
+
+            Assert.That(image[hotRed], Is.EqualTo(clean[hotRed]).Within(0.0005f));
+            Assert.That(image[hotBlue], Is.EqualTo(clean[hotBlue]).Within(0.0005f));
+            image[hotRed] = clean[hotRed];
+            image[hotBlue] = clean[hotBlue];
+            Assert.That(image, Is.EqualTo(clean));
+        }
+
+        [Test]
         public void HotPixelCleanupReusesScratchAfterWarmup() {
             float[] image = Enumerable.Repeat(0.1f, 257 * 129).ToArray();
             ImageMath.Instance.RemoveHotPixelOutliers(image, 257, 129);
