@@ -7,10 +7,13 @@ namespace NINA.Plugin.Livestack.Image {
     [JsonObject(MemberSerialization.OptIn)]
     public class CalibrationFrameMeta {
 
+        private int binX = -1;
+        private int binY = -1;
+        private bool hasBinX;
+        private bool hasBinY;
+
         public CalibrationFrameMeta() {
             Mean = float.NaN;
-            BinX = -1;
-            BinY = -1;
         }
 
         public CalibrationFrameMeta(CalibrationFrameType type, string path, int gain, int offset, int binX, int binY, double exposureTime, string filter, int width, int height, float mean) {
@@ -40,10 +43,26 @@ namespace NINA.Plugin.Livestack.Image {
         public int Offset { get; set; }
 
         [JsonProperty]
-        public int BinX { get; set; }
+        public int BinX {
+            get => binX;
+            set {
+                binX = value;
+                hasBinX = true;
+            }
+        }
 
         [JsonProperty]
-        public int BinY { get; set; }
+        public int BinY {
+            get => binY;
+            set {
+                binY = value;
+                hasBinY = true;
+            }
+        }
+
+        internal bool HasBinX => hasBinX;
+
+        internal bool HasBinY => hasBinY;
 
         [JsonProperty]
         public double ExposureTime { get; set; }

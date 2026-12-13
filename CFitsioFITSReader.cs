@@ -244,6 +244,23 @@ namespace NINA.Plugin.Livestack {
             return header;
         }
 
+        public static (int BinX, int BinY) ExtractBinning(FITSHeader header, ImageMetaData metaData) {
+            bool hasBinX = false;
+            bool hasBinY = false;
+            if (header?.HeaderCards != null) {
+                foreach (FITSHeaderCard card in header.HeaderCards) {
+                    if (string.Equals(card.Key, "XBINNING", StringComparison.OrdinalIgnoreCase)) {
+                        hasBinX = true;
+                    } else if (string.Equals(card.Key, "YBINNING", StringComparison.OrdinalIgnoreCase)) {
+                        hasBinY = true;
+                    }
+                }
+            }
+            int binX = hasBinX && metaData?.Camera.BinX > 0 ? metaData.Camera.BinX : -1;
+            int binY = hasBinY && metaData?.Camera.BinY > 0 ? metaData.Camera.BinY : -1;
+            return (binX, binY);
+        }
+
         public static DATATYPE GetDataType(Type T) {
             if (T == typeof(ushort)) {
                 return DATATYPE.TUSHORT;

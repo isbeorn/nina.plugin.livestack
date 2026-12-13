@@ -65,6 +65,8 @@
                                     <DataGridTextColumn Header="Filter" Binding="{Binding Filter}"/>
                                     <DataGridTextColumn Header="Gain" Binding="{Binding Gain}"/>
                                     <DataGridTextColumn Header="Offset" Binding="{Binding Offset}"/>
+                                    <DataGridTextColumn Header="Bin X" Binding="{Binding BinX}"/>
+                                    <DataGridTextColumn Header="Bin Y" Binding="{Binding BinY}"/>
                                     <DataGridTextColumn Header="Seconds" Binding="{Binding ExposureTime}"/>
                                     <DataGridTextColumn Header="Path" Binding="{Binding Path}" IsReadOnly="True" Width="*"/>
                                 </DataGrid.Columns>

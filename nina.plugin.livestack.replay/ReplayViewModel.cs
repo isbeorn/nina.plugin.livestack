@@ -144,7 +144,7 @@ namespace NINA.Plugin.Livestack.Replay {
                     LivestackMediator.CalibrationVM.AddCalibrationFrame(master);
                     Masters.Add(master);
                 }
-                Status = "Calibration masters ready. Verify their filter, gain and offset in the table.";
+                Status = "Calibration masters ready. Verify their filter, gain, offset and binning in the table.";
             });
         }
 

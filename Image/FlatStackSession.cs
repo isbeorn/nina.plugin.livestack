@@ -2,6 +2,7 @@ using MathNet.Numerics.Statistics;
 using NINA.Core.Model;
 using NINA.Core.Utility;
 using NINA.Image.FileFormat.FITS;
+using NINA.Image.ImageData;
 using NINA.Plugin.Livestack.Utility;
 using System;
 using System.Collections.Generic;
@@ -131,11 +132,15 @@ namespace NINA.Plugin.Livestack.Image {
             string output = CoreUtil.GetUniqueFilePath(Path.Combine(folder, CoreUtil.ReplaceAllInvalidFilenameChars($"MASTER_FLAT_{target}_{filter}.fits")), "{0}_{1}");
             try {
                 CFitsioFITSExtendedWriter writer = new(output, stack, first.Width, first.Height);
-                var metaData = first.RestoreMetaData();
+                FITSHeader header = first.ReadHeader();
+                ImageMetaData metaData = new();
+                try { metaData = header.ExtractMetaData(); }
+                catch (Exception ex) { Logger.Error(ex.Message); }
+                (int binX, int binY) = CFitsioFITSReader.ExtractBinning(header, metaData);
                 try { writer.PopulateHeaderCards(metaData); }
                 finally { writer.Close(); }
                 token.ThrowIfCancellationRequested();
-                addMaster(new CalibrationFrameMeta(CalibrationFrameType.FLAT, output, 0, 0, metaData.Camera.BinX, metaData.Camera.BinY, 0, filter, first.Width, first.Height, (float)stack.Mean()));
+                addMaster(new CalibrationFrameMeta(CalibrationFrameType.FLAT, output, 0, 0, binX, binY, 0, filter, first.Width, first.Height, (float)stack.Mean()));
             } catch {
                 File.Delete(output);
                 throw;

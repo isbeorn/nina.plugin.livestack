@@ -89,14 +89,20 @@ namespace NINA.Plugin.Livestack {
         }
 
         private bool BackfillBinningIfUnknown(CalibrationFrameMeta item) {
-            if (item.BinX != -1 || item.BinY != -1) {
+            if (item.HasBinX && item.HasBinY) {
                 return false;
             }
             try {
                 using (var fits = new CFitsioFITSReader(item.Path)) {
-                    var metaData = fits.ReadHeader().ExtractMetaData();
-                    item.BinX = metaData.Camera.BinX;
-                    item.BinY = metaData.Camera.BinY;
+                    var header = fits.ReadHeader();
+                    var metaData = header.ExtractMetaData();
+                    var (binX, binY) = CFitsioFITSReader.ExtractBinning(header, metaData);
+                    if (!item.HasBinX) {
+                        item.BinX = binX;
+                    }
+                    if (!item.HasBinY) {
+                        item.BinY = binY;
+                    }
                 }
                 return true;
             } catch (Exception ex) {
@@ -184,13 +190,13 @@ namespace NINA.Plugin.Livestack {
                 var extension = Path.GetExtension(dialog.FileName).ToLower();
                 if (extension == ".fits" || extension == ".fit") {
                     using (var fits = new CFitsioFITSReader(dialog.FileName)) {
-                        var metaData = fits.ReadHeader().ExtractMetaData();
+                        var header = fits.ReadHeader();
+                        var metaData = header.ExtractMetaData();
 
                         imageType = metaData.Image.ImageType;
                         gain = metaData.Camera.Gain;
                         offset = metaData.Camera.Offset;
-                        binX = metaData.Camera.BinX;
-                        binY = metaData.Camera.BinY;
+                        (binX, binY) = CFitsioFITSReader.ExtractBinning(header, metaData);
                         filter = metaData.FilterWheel.Filter;
                         exposureTime = double.IsNaN(metaData.Image.ExposureTime) ? 0 : metaData.Image.ExposureTime;
                         width = fits.Width;
@@ -255,13 +261,13 @@ namespace NINA.Plugin.Livestack {
                 var extension = Path.GetExtension(dialog.FileName).ToLower();
                 if (extension == ".fits" || extension == ".fit") {
                     using (var fits = new CFitsioFITSReader(dialog.FileName)) {
-                        var metaData = fits.ReadHeader().ExtractMetaData();
+                        var header = fits.ReadHeader();
+                        var metaData = header.ExtractMetaData();
 
                         imageType = metaData.Image.ImageType;
                         gain = metaData.Camera.Gain;
                         offset = metaData.Camera.Offset;
-                        binX = metaData.Camera.BinX;
-                        binY = metaData.Camera.BinY;
+                        (binX, binY) = CFitsioFITSReader.ExtractBinning(header, metaData);
                         filter = metaData.FilterWheel.Filter;
                         exposureTime = double.IsNaN(metaData.Image.ExposureTime) ? 0 : metaData.Image.ExposureTime;
                         width = fits.Width;

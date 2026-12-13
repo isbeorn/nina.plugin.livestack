@@ -4,6 +4,7 @@ using NINA.Core.Interfaces;
 using NINA.Core.Model;
 using NINA.Core.Utility.WindowService;
 using NINA.Equipment.Interfaces.Mediator;
+using NINA.Image.FileFormat.FITS;
 using NINA.Image.ImageAnalysis;
 using NINA.Image.ImageData;
 using NINA.Image.Interfaces;
@@ -71,7 +72,9 @@ namespace NINA.Plugin.Livestack.Replay {
 
         public CalibrationFrameMeta ReadMaster(string path, CalibrationFrameType type) {
             using CFitsioFITSReader reader = new(path);
-            ImageMetaData metadata = reader.ReadHeader().ExtractMetaData();
+            FITSHeader header = reader.ReadHeader();
+            ImageMetaData metadata = header.ExtractMetaData();
+            (int binX, int binY) = CFitsioFITSReader.ExtractBinning(header, metadata);
             double sum = 0;
             float[] row = new float[reader.Width];
             if (type == CalibrationFrameType.FLAT) {
@@ -81,7 +84,7 @@ namespace NINA.Plugin.Livestack.Replay {
                 }
             }
             return new CalibrationFrameMeta(type, path, metadata.Camera.Gain, metadata.Camera.Offset,
-                metadata.Camera.BinX, metadata.Camera.BinY,
+                binX, binY,
                 double.IsFinite(metadata.Image.ExposureTime) ? metadata.Image.ExposureTime : 0,
                 string.IsNullOrWhiteSpace(metadata.FilterWheel.Filter) ? LiveStackBag.NOFILTER : metadata.FilterWheel.Filter,
                 reader.Width, reader.Height, type == CalibrationFrameType.FLAT ? (float)(sum / ((long)reader.Width * reader.Height)) : float.NaN);

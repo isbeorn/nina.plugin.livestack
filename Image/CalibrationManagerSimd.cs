@@ -144,31 +144,58 @@ namespace NINA.Plugin.Livestack.Image {
             }
         }
 
-        private static bool MatchesBinning(CalibrationFrameMeta x, int binX, int binY) {
-            return (x.BinX == binX && x.BinY == binY) || (x.BinX == -1 && x.BinY == -1);
+        private static CalibrationFrameMeta SelectByBinning(IList<CalibrationFrameMeta> library, Func<CalibrationFrameMeta, bool> predicate, int binX, int binY) {
+            CalibrationFrameMeta best = null;
+            int bestScore = -1;
+            foreach (CalibrationFrameMeta x in library) {
+                if (!predicate(x)) {
+                    continue;
+                }
+                int score = GetBinningMatchScore(x, binX, binY);
+                if (score > bestScore) {
+                    best = x;
+                    bestScore = score;
+                    if (bestScore == 3) {
+                        break;
+                    }
+                }
+            }
+            return best;
+        }
+
+        private static int GetBinningMatchScore(CalibrationFrameMeta x, int binX, int binY) {
+            bool exactX = x.BinX == binX;
+            bool exactY = x.BinY == binY;
+            if (!exactX && x.BinX != -1) {
+                return -1;
+            }
+            if (!exactY && x.BinY != -1) {
+                return -1;
+            }
+            return (exactX && x.BinX != -1 ? 2 : 0) + (exactY && x.BinY != -1 ? 1 : 0);
         }
 
         private CalibrationMaster GetBiasMaster(int width, int height, int gain, int offset, int binX, int binY) {
             CalibrationFrameMeta meta =
-                BiasLibrary.FirstOrDefault(x => x.Gain == gain && x.Offset == offset && x.Width == width && x.Height == height && MatchesBinning(x, binX, binY))
-                ?? BiasLibrary.FirstOrDefault(x => x.Gain == gain && x.Offset == -1 && x.Width == width && x.Height == height && MatchesBinning(x, binX, binY))
-                ?? BiasLibrary.FirstOrDefault(x => x.Gain == -1 && x.Offset == offset && x.Width == width && x.Height == height && MatchesBinning(x, binX, binY))
-                ?? BiasLibrary.FirstOrDefault(x => x.Gain == -1 && x.Offset == -1 && x.Width == width && x.Height == height && MatchesBinning(x, binX, binY));
+                SelectByBinning(BiasLibrary, x => x.Gain == gain && x.Offset == offset && x.Width == width && x.Height == height, binX, binY)
+                ?? SelectByBinning(BiasLibrary, x => x.Gain == gain && x.Offset == -1 && x.Width == width && x.Height == height, binX, binY)
+                ?? SelectByBinning(BiasLibrary, x => x.Gain == -1 && x.Offset == offset && x.Width == width && x.Height == height, binX, binY)
+                ?? SelectByBinning(BiasLibrary, x => x.Gain == -1 && x.Offset == -1 && x.Width == width && x.Height == height, binX, binY);
             return GetOrCreateMaster(meta, CalibrationFrameType.BIAS);
         }
 
         private CalibrationMaster GetDarkMaster(int width, int height, double exposureTime, int gain, int offset, int binX, int binY) {
             CalibrationFrameMeta meta =
-                DarkLibrary.FirstOrDefault(x => x.Gain == gain && x.Offset == offset && x.ExposureTime == exposureTime && x.Width == width && x.Height == height && MatchesBinning(x, binX, binY))
-                ?? DarkLibrary.FirstOrDefault(x => x.Gain == gain && x.Offset == -1 && x.ExposureTime == exposureTime && x.Width == width && x.Height == height && MatchesBinning(x, binX, binY))
-                ?? DarkLibrary.FirstOrDefault(x => x.Gain == -1 && x.Offset == offset && x.ExposureTime == exposureTime && x.Width == width && x.Height == height && MatchesBinning(x, binX, binY))
-                ?? DarkLibrary.FirstOrDefault(x => x.Gain == -1 && x.Offset == -1 && x.ExposureTime == exposureTime && x.Width == width && x.Height == height && MatchesBinning(x, binX, binY));
+                SelectByBinning(DarkLibrary, x => x.Gain == gain && x.Offset == offset && x.ExposureTime == exposureTime && x.Width == width && x.Height == height, binX, binY)
+                ?? SelectByBinning(DarkLibrary, x => x.Gain == gain && x.Offset == -1 && x.ExposureTime == exposureTime && x.Width == width && x.Height == height, binX, binY)
+                ?? SelectByBinning(DarkLibrary, x => x.Gain == -1 && x.Offset == offset && x.ExposureTime == exposureTime && x.Width == width && x.Height == height, binX, binY)
+                ?? SelectByBinning(DarkLibrary, x => x.Gain == -1 && x.Offset == -1 && x.ExposureTime == exposureTime && x.Width == width && x.Height == height, binX, binY);
             return GetOrCreateMaster(meta, CalibrationFrameType.DARK);
         }
 
         private CalibrationMaster GetFlatMaster(int width, int height, int binX, int binY, string inFilter) {
             string filter = string.IsNullOrWhiteSpace(inFilter) ? LiveStackBag.NOFILTER : inFilter;
-            CalibrationFrameMeta meta = FlatLibrary.FirstOrDefault(x => x.Filter == filter && x.Width == width && x.Height == height && MatchesBinning(x, binX, binY));
+            CalibrationFrameMeta meta = SelectByBinning(FlatLibrary, x => x.Filter == filter && x.Width == width && x.Height == height, binX, binY);
             return GetOrCreateMaster(meta, CalibrationFrameType.FLAT);
         }
 
