@@ -1,5 +1,16 @@
 # Livestack
 
+## 1.1.6.0
+
+- Calibration master selection now considers camera binning for bias, dark and flat masters, with an "Ignore" option when binning does not need to match.
+- Fixed hot-pixel removal on one-shot color (OSC) frames so pixels are compared only against neighbors of the same color channel, preserving stars and fine detail.
+- Fixed stack previews turning into a harsh black-and-white image after long sessions on faint channels by computing preview statistics and stretching directly from the floating-point stack.
+- Reduced CPU usage spikes during live stacking, debayering, hot-pixel cleanup, alignment and background extraction so capture PCs stay responsive while processing frames faster.
+
+## 1.1.5.1
+
+- Moved verbose alignment logging to debug level.
+
 ## 1.1.5.0
 
 - Fixed N.I.N.A. hanging when closing the application while live stacking is active.
