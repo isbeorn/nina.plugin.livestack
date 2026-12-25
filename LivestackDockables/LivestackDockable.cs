@@ -13,6 +13,7 @@ using NINA.Image.Interfaces;
 using NINA.Plugin.Interfaces;
 using NINA.Plugin.Livestack.Image;
 using NINA.Plugin.Livestack.QualityGate;
+using NINA.Plugin.Livestack.Utility;
 using NINA.Profile.Interfaces;
 using NINA.WPF.Base.Interfaces.Mediator;
 using NINA.WPF.Base.ViewModel;
@@ -126,15 +127,16 @@ namespace NINA.Plugin.Livestack.LivestackDockables {
                 return session.EnqueueBackgroundAsync(frameToken => PrepareFrameAsync(image, patterns, frameToken, temporaryDirectory));
             };
             activeSession = session;
+            LastBeforeSaveListener listener = null;
             try {
                 IsExpanded = false;
-                imageSaveMediator.BeforeFinalizeImageSaved += receive;
+                listener = new LastBeforeSaveListener(imageSaveMediator, receive);
                 _ = messageBroker.Publish(new LiveStackStatusBroadcast(LiveStackStatus.Running, correlation));
                 applicationStatusMediator.StatusUpdate(new ApplicationStatus() { Source = "Live Stack", Status = "Waiting for first frame" });
                 // N.I.N.A. blocks the WPF dispatcher while awaiting plugin teardown.
                 await session.Completion.ConfigureAwait(false);
             } finally {
-                imageSaveMediator.BeforeFinalizeImageSaved -= receive;
+                listener?.Dispose();
                 await session.DisposeAsync().ConfigureAwait(false);
                 try { if (Directory.Exists(temporaryDirectory)) Directory.Delete(temporaryDirectory, true); } catch (Exception ex) { Logger.Error(ex); }
                 await ReleaseCalibrationAsync().ConfigureAwait(false);
