@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -20,10 +21,33 @@ namespace NINA.Plugin.Livestack {
         }
 
         [DllImport("cfitsionative.dll", CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi, EntryPoint = "ffdkinit")]
-        public static extern int fits_create_diskfile(out nint fptr, [MarshalAs(UnmanagedType.LPStr)] string filename, out int status);
+        private static extern int _fits_create_diskfile(out nint fptr, [MarshalAs(UnmanagedType.LPStr)] string filename, out int status);
+
+        public static int fits_create_diskfile(out nint fptr, string filename, out int status) {
+            return _fits_create_diskfile(out fptr, ToExtendedLengthPath(filename), out status);
+        }
 
         [DllImport("cfitsionative.dll", CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi, EntryPoint = "ffdkopn")]
-        public static extern int fits_open_diskfile(out nint fptr, [MarshalAs(UnmanagedType.LPStr)] string filename, int iomode, out int status);
+        private static extern int _fits_open_diskfile(out nint fptr, [MarshalAs(UnmanagedType.LPStr)] string filename, int iomode, out int status);
+
+        public static int fits_open_diskfile(out nint fptr, string filename, int iomode, out int status) {
+            return _fits_open_diskfile(out fptr, ToExtendedLengthPath(filename), iomode, out status);
+        }
+
+        /// <summary>
+        /// CFITSIO opens files through the C runtime, which rejects paths of 260 or more characters.
+        /// The extended-length form of a path is exempt from that limit, for local drives and network shares alike.
+        /// </summary>
+        internal static string ToExtendedLengthPath(string path) {
+            string fullPath = Path.GetFullPath(path);
+            if (fullPath.StartsWith(@"\\?\", StringComparison.Ordinal) || fullPath.StartsWith(@"\\.\", StringComparison.Ordinal)) {
+                return fullPath;
+            }
+            if (fullPath.StartsWith(@"\\", StringComparison.Ordinal)) {
+                return @"\\?\UNC\" + fullPath[2..];
+            }
+            return @"\\?\" + fullPath;
+        }
 
         [DllImport("cfitsionative.dll", CallingConvention = CallingConvention.Cdecl, EntryPoint = "ffgpxv")]
         public static extern int fits_read_pix(nint fptr, NINA.Image.FileFormat.FITS.CfitsioNative.DATATYPE datatype, IntPtr firstpix, long nelem, nint nulval, nint array, out int anynul, out int status);

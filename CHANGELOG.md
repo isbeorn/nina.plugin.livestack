@@ -1,5 +1,10 @@
 # Livestack
 
+## Unreleased
+
+- Fixed frames being skipped, and calibrated frames, stacks and flat masters failing to save, when the full file path is 260 characters or longer.
+- Fixed file name patterns of other plugins, such as the Target Scheduler session identifier, missing from file names when live stacking was started before the other plugin.
+
 ## 1.1.6.0
 
 - Calibration master selection now considers camera binning for bias, dark and flat masters, with an "Ignore" option when binning does not need to match.

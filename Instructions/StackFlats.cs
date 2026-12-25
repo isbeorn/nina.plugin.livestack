@@ -5,6 +5,7 @@ using NINA.Core.Utility;
 using NINA.Image.Interfaces;
 using NINA.Plugin.Livestack.Image;
 using NINA.Plugin.Livestack.LivestackDockables;
+using NINA.Plugin.Livestack.Utility;
 using NINA.Profile.Interfaces;
 using NINA.Sequencer.Container;
 using NINA.Sequencer.SequenceItem;
@@ -30,7 +31,7 @@ namespace NINA.Plugin.Livestack.Instructions {
         private IImageSaveMediator imageSaveMediator;
         private IApplicationStatusMediator applicationStatusMediator;
         private FlatStackSession session;
-        private Func<object, BeforeFinalizeImageSavedEventArgs, Task> receive;
+        private LastBeforeSaveListener listener;
         private Task previousWork = Task.CompletedTask;
 
         [ImportingConstructor]
@@ -94,13 +95,12 @@ namespace NINA.Plugin.Livestack.Instructions {
             FlatStackSession current = new(LivestackMediator.CalibrationVM, workingDirectory, RetrieveTarget(Parent),
                 LivestackMediator.Plugin.SaveCalibratedFlats, previousWork, () => RaisePropertyChanged(nameof(QueueEntries)));
             session = current;
-            receive = (sender, e) => {
+            listener = new LastBeforeSaveListener(imageSaveMediator, (sender, e) => {
                 IImageData image = e.Image.RawImageData;
                 if (image.MetaData.Image.ImageType != "FLAT") return Task.CompletedTask;
                 IList<ImagePattern> patterns = e.Patterns.Select(pattern => new ImagePattern(pattern.Key, pattern.Description, pattern.Category) { Value = pattern.Value }).ToList();
                 return current.EnqueueAsync(token => PrepareFlatAsync(image, patterns, workingDirectory, token));
-            };
-            imageSaveMediator.BeforeFinalizeImageSaved += receive;
+            });
         }
 
         public override void SequenceBlockTeardown() {
@@ -112,9 +112,8 @@ namespace NINA.Plugin.Livestack.Instructions {
         }
 
         private void Unsubscribe() {
-            if (receive == null) return;
-            imageSaveMediator.BeforeFinalizeImageSaved -= receive;
-            receive = null;
+            listener?.Dispose();
+            listener = null;
         }
 
         private static async Task ObserveCompletionAsync(Task work) {
